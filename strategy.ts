@@ -27,6 +27,22 @@
 // fixed constants. Paper money only.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
+import {
+  ExposureLedger,
+  assertRiskLimits,
+  decideExit,
+  markValueSol,
+  sanitizeOrders,
+  summarizeOrders,
+} from './risk.ts';
+import type { ExitReason } from './risk.ts';
+
+// The signal logic lives in this file; the parts that must never misbehave
+// (parameter validation, exit precedence, exposure accounting, order
+// hygiene) live in risk.ts as pure, unit-checked helpers. The split is
+// deliberate: tuning the entry signal should never require touching the
+// code that decides when to cut a loss, and verify.ts can pin the risk
+// behaviour down without standing up the replay harness.
 
 export interface Params {
   window: number;
@@ -150,7 +166,134 @@ interface Held {
   lastValue: number;
 }
 
-export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
+// ---------------------------------------------------------------------------
+// Pure signal helpers. Each is exported so verify.ts can check the exact
+// arithmetic the entry signal relies on, in isolation, with hand-computed
+// cases. None of them read strategy state; the stateful code below is a
+// thin orchestration over these.
+// ---------------------------------------------------------------------------
+
+/**
+ * One exponential-moving-average step: ema' = price*alpha + ema*(1-alpha).
+ * Alpha is per-trade (not per-slot) because the tape is trade-driven: a
+ * curve with no trades has no new information, so its averages should not
+ * decay toward a stale price while it sits quiet.
+ */
+export function emaStep(previous: number, price: number, alpha: number): number {
+  return price * alpha + previous * (1 - alpha);
+}
+
+/** Signed SOL flow of one tick: buys add, sells subtract. */
+export function signedSol(tick: Pick<Tick, 'buy' | 'sol'>): number {
+  return tick.buy ? tick.sol : -tick.sol;
+}
+
+/**
+ * Net signed flow over the trailing `window` slots ending at `now`.
+ * The boundary is exclusive (slot > now - window), matching the window
+ * the entry signal aggregates over, so a tick exactly `window` slots old
+ * counts in neither. Ticks are stored oldest-first, so scanning backwards
+ * can stop at the first tick outside the window.
+ */
+export function windowFlow(ticks: readonly Tick[], now: number, window: number): number {
+  let net = 0;
+  for (let i = ticks.length - 1; i >= 0; i--) {
+    const tick = ticks[i]!;
+    if (tick.slot <= now - window) break;
+    net += signedSol(tick);
+  }
+  return net;
+}
+
+/**
+ * Flow-acceleration test: the newer half of the window must carry at
+ * least `accel` times the older half's net flow, and must itself be
+ * positive. The positivity clause matters when the older half is
+ * negative: netNew >= accel * (negative) is trivially true for a merely
+ * flat newer half, which is not acceleration in any useful sense.
+ */
+export function flowAccelerating(netOld: number, netNew: number, accel: number): boolean {
+  return netNew > 0 && netNew >= accel * netOld;
+}
+
+/**
+ * Price-run test: the move across the window must be a rise (a falling
+ * curve is not breaking out) but not already extended past `maxUp`
+ * (buying after a >60% window run is chasing, and the stop distance no
+ * longer compensates for the entry price).
+ */
+export function priceRunInRange(startPrice: number, lastPrice: number, maxUp: number): boolean {
+  if (startPrice <= 0) return false;
+  const up = lastPrice / startPrice - 1;
+  return up >= 0 && up <= maxUp;
+}
+
+/**
+ * Near-high test: the last price must sit within (1 - nearHigh) of the
+ * window high. With nearHigh = 0.99 that is "within 1% of the high" — a
+ * breakout that has already rolled over by more than that is treated as
+ * a failed breakout, not a dip to buy.
+ */
+export function nearWindowHigh(lastPrice: number, high: number, nearHigh: number): boolean {
+  return high > 0 && lastPrice >= high * nearHigh;
+}
+
+/**
+ * Reserve-growth test: real SOL reserves must have grown by at least the
+ * `growth` multiple across the window. Price can be moved by one wallet
+ * trading against itself; real reserves only grow when outside SOL
+ * actually arrives and stays, so this is the anti-wash-trading leg of
+ * the entry signal.
+ */
+export function reservesGrew(startRqSol: number, rqSol: number, growth: number): boolean {
+  return startRqSol > 0 && rqSol >= startRqSol * growth;
+}
+
+/**
+ * Running counters describing what the bot actually did, exposed for
+ * diagnostics and verify.ts. They never influence a decision — the
+ * strategy reads market state, not its own scoreboard — with the single
+ * pre-existing exception of guardrail pacing, which reads the distinct
+ * filled-coin count (kept separately as `myCoins` below).
+ */
+export interface StrategyDiagnostics {
+  batches: number;
+  entriesOpened: number;
+  pyramidAdds: number;
+  probesOpened: number;
+  buyOrders: number;
+  sellOrders: number;
+  buySolOrdered: number;
+  exitsByReason: Record<ExitReason, number>;
+  filledCoins: number;
+  openMain: number;
+  openProbes: number;
+}
+
+/** A Bot that can also report its diagnostics snapshot. */
+export interface DiagnosticBot extends Bot {
+  diagnostics(): StrategyDiagnostics;
+}
+
+function emptyExitCounts(): Record<ExitReason, number> {
+  return {
+    none: 0,
+    'already-exiting': 0,
+    'stop-loss': 0,
+    'take-profit': 0,
+    'trailing-stop': 0,
+    fade: 0,
+    'big-sell': 0,
+    'creator-sold': 0,
+    'time-limit': 0,
+  };
+}
+
+export function createStrategy(p: Params = DEFAULT_PARAMS): DiagnosticBot {
+  // Fail before the first batch if the risk limits are internally
+  // inconsistent (see risk.ts). A bot that cannot start is recoverable;
+  // a bot silently trading un-graded parameters is not.
+  assertRiskLimits(p);
   const tapes = new Map<Pubkey, Tape>();
   const held = new Map<Pubkey, Held>();
   const probes = new Map<Pubkey, boolean>();
@@ -158,6 +301,20 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   const myCoins = new Set<Pubkey>();
   let firstSlot: number | null = null;
   const keep = p.window + 5;
+  // Mirrors per-coin exposure for cap checks and concentration reporting.
+  // Rebuilt from `held` each batch (the source of truth), then updated as
+  // this batch's buys are decided, so intra-batch adds see each other.
+  const ledger = new ExposureLedger(p.maxExposureSol);
+  const counters = {
+    batches: 0,
+    entriesOpened: 0,
+    pyramidAdds: 0,
+    probesOpened: 0,
+    buyOrders: 0,
+    sellOrders: 0,
+    buySolOrdered: 0,
+    exitsByReason: emptyExitCounts(),
+  };
 
   const tapeOf = (mint: Pubkey): Tape => {
     let t = tapes.get(mint);
@@ -168,15 +325,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return t;
   };
 
-  const flow = (t: Tape, now: number, w: number): number => {
-    let net = 0;
-    for (let i = t.ticks.length - 1; i >= 0; i--) {
-      const tr = t.ticks[i]!;
-      if (tr.slot <= now - w) break;
-      net += tr.buy ? tr.sol : -tr.sol;
-    }
-    return net;
-  };
+  const flow = (t: Tape, now: number, w: number): number => windowFlow(t.ticks, now, w);
 
   const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
     if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
@@ -208,7 +357,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         startPrice = tr.price;
         startRq = tr.rqSol;
       }
-      const signed = tr.buy ? tr.sol : -tr.sol;
+      const signed = signedSol(tr);
       if (tr.slot <= mid) netOld += signed;
       else netNew += signed;
       if (tr.buy) {
@@ -224,16 +373,32 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     if (buys < p.minBuys || byUser.size < p.minBuyers) return false;
     if (buySol - sellSol < p.minNetSol) return false;
     if (startPrice <= 0 || startRq <= 0) return false;
-    const up = last / startPrice - 1;
-    if (up < 0 || up > p.maxPriceUp) return false;
-    if (last < high * p.nearHigh) return false;
-    if (netNew <= 0 || netNew < p.accel * netOld) return false;
-    if (rqSol < startRq * p.minReserveGrowth) return false;
+    if (!priceRunInRange(startPrice, last, p.maxPriceUp)) return false;
+    if (!nearWindowHigh(last, high, p.nearHigh)) return false;
+    if (!flowAccelerating(netOld, netNew, p.accel)) return false;
+    if (!reservesGrew(startRq, rqSol, p.minReserveGrowth)) return false;
     return true;
   };
 
   return {
+    diagnostics(): StrategyDiagnostics {
+      return {
+        batches: counters.batches,
+        entriesOpened: counters.entriesOpened,
+        pyramidAdds: counters.pyramidAdds,
+        probesOpened: counters.probesOpened,
+        buyOrders: counters.buyOrders,
+        sellOrders: counters.sellOrders,
+        buySolOrdered: counters.buySolOrdered,
+        exitsByReason: { ...counters.exitsByReason },
+        filledCoins: myCoins.size,
+        openMain: held.size,
+        openProbes: probes.size,
+      };
+    },
+
     onBatch(state: BotState, batch: Batch): OrderInput[] {
+      counters.batches++;
       const now = batch.slot;
       if (firstSlot === null) firstSlot = now;
       const bigSell = new Set<Pubkey>();
@@ -266,8 +431,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             t.emaFast = price;
             t.emaSlow = price;
           } else {
-            t.emaFast = price * p.emaFast + t.emaFast * (1 - p.emaFast);
-            t.emaSlow = price * p.emaSlow + t.emaSlow * (1 - p.emaSlow);
+            t.emaFast = emaStep(t.emaFast, price, p.emaFast);
+            t.emaSlow = emaStep(t.emaSlow, price, p.emaSlow);
           }
           traded.add(e.mint);
           if (!e.is_buy && sol >= p.bigSellSol) bigSell.add(e.mint);
@@ -309,21 +474,32 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
         const rqSol = (mk ? Number(mk.real_quote_reserves) : Number(curve.real_quote_reserves)) / LAMPORTS;
         const tokens = Number(pos.token_amount);
-        const value = ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx;
+        const value = markValueSol(tokens, vq, vt, CURVE_FEE, tx, LAMPORTS);
         const cost = Number(pos.cost_lamports) / LAMPORTS;
         if (value > h.peakValue) h.peakValue = value;
         h.lastValue = value;
         const riding = rqSol >= p.rideRqSol;
-        let exit = h.exiting;
         const t = tapeOf(mint);
-        if (!exit && value < cost * (1 - (riding ? p.rideStopLoss : p.stopLoss))) exit = true;
-        if (!exit && !riding && p.takeProfit > 0 && value >= cost * (1 + p.takeProfit)) exit = true;
-        if (!exit && !riding && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
-        if (!exit && !riding && flow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
-        if (!exit && !riding && bigSell.has(mint)) exit = true;
-        if (!exit && !riding && t.devSold) exit = true;
-        if (!exit && now - h.opened > p.maxHold && value < cost * (1 + p.holdIfUp)) exit = true;
-        if (!exit) continue;
+        // Exit precedence and thresholds live in risk.ts (decideExit) so
+        // they can be unit-checked; this loop only gathers the inputs and
+        // acts on the decision. Recording the reason costs nothing and
+        // makes the tuning log auditable after a run.
+        const decision = decideExit(
+          {
+            valueSol: value,
+            costSol: cost,
+            peakValueSol: h.peakValue,
+            riding,
+            alreadyExiting: h.exiting,
+            fadeFlowSol: flow(t, now, p.fadeWindow),
+            bigSellSeen: bigSell.has(mint),
+            creatorSold: t.devSold,
+            heldSlots: now - h.opened,
+          },
+          p,
+        );
+        if (!decision.exit) continue;
+        if (!h.exiting) counters.exitsByReason[decision.reason]++;
         h.exiting = true;
         if (pendingByMint.has(mint)) {
           let sellPending = false;
@@ -354,10 +530,18 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       let free = Number(state.freeCashLamports()) / LAMPORTS;
       let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
       let mainLeft = p.maxMain - held.size;
-      let exposure = 0;
-      for (const [mint, h] of held) {
-        exposure += Math.max(h.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS);
-      }
+      // Exposure is the greater of what we ordered and what the harness
+      // says the position cost — if a fill came in larger than the order
+      // (price moved in our favour on the way in), the cap must respect
+      // the real cost, not our intention. The ledger mirrors this so the
+      // cap check below and the diagnostics snapshot agree by construction.
+      ledger.reset(
+        [...held].map(([mint, h]) => [
+          mint,
+          Math.max(h.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS),
+        ] as const),
+      );
+      let exposure = ledger.totalSol();
       for (const mint of traded) {
         if (orders.length >= cap) break;
         const curve = state.curves.get(mint);
@@ -386,10 +570,16 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         let amount = Math.min(capSol, want, p.maxChunkSol, p.maxExposureSol - exposure);
         if (amount > free - tx) amount = free - tx;
         if (amount < p.minBuySol) continue;
+        // Belt and braces: the arithmetic above already caps by remaining
+        // exposure, but the ledger is the independent witness. If the two
+        // ever disagree (a future sizing edit), skip the buy rather than
+        // breach the exposure cap.
+        if (!ledger.canAdd(amount)) continue;
         const lamports = BigInt(Math.floor(amount * LAMPORTS));
         orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
         free -= amount + tx;
         exposure += amount;
+        ledger.add(mint, amount);
         if (h === undefined) {
           held.set(mint, {
             opened: now,
@@ -401,11 +591,13 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             lastValue: 0,
           });
           t.entries++;
+          counters.entriesOpened++;
           slotsLeft--;
           mainLeft--;
         } else {
           h.invested += amount;
           h.lastAddPrice = price;
+          counters.pyramidAdds++;
         }
       }
 
@@ -428,12 +620,23 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
               max_slippage_bps: p.buySlipBps,
             });
             probes.set(mint, false);
+            counters.probesOpened++;
             free -= p.probeSol + tx;
           }
         }
       }
       void myFills;
-      return orders;
+      // Final hygiene gate (risk.ts): duplicates, non-positive amounts,
+      // out-of-range slippage, and over-cap replies are dropped/clamped
+      // here instead of failing the run as protocol violations. For the
+      // orders decided above this is a no-op; the summary feeds the
+      // diagnostics counters so ordered volume is auditable per run.
+      const clean = sanitizeOrders(orders, cap);
+      const summary = summarizeOrders(clean, LAMPORTS);
+      counters.buyOrders += summary.buys;
+      counters.sellOrders += summary.sells;
+      counters.buySolOrdered += summary.buySol;
+      return clean;
     },
   };
 }

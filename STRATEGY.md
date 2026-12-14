@@ -28,6 +28,21 @@ exit when 20-slot net flow < −0.5 SOL; big-sell exit on any single sell
 ≥ 60 SOL real reserves are ridden to migration: TP/trail/fade/big-sell/
 creator exits off, only a deep 35% stop (and the time limit rule) remains.
 
+## Risk guards (risk.ts, checked by verify.ts)
+
+Exit precedence is a pure function (`decideExit`): stop first, then
+take-profit, trailing, fade, big-sell, creator-sale, time limit — with
+the riding exceptions above. Parameters are validated at startup
+(nested size caps, fraction ranges, ride stop at least as deep as the
+normal stop); exposure is mirrored in a ledger whose cap check must
+agree with the sizing arithmetic before any buy is emitted; and every
+reply passes `sanitizeOrders` (duplicates / non-positive amounts /
+out-of-range slippage dropped or clamped, batch cap enforced) so a
+future edit fails soft instead of as a protocol violation. None of
+this changes a threshold: `node verify.ts` pins the arithmetic with
+hand-computed cases, and the dev grade below is re-measured after the
+refactor.
+
 ## Guardrail pacing
 
 If fewer than 22 distinct coins have a filled round trip after 25,000 slots,
@@ -48,6 +63,10 @@ it is reported honestly, not dressed up.
   byte. Ranked yes, prize no on dev (below hold-cash) — honest result.
 - TP +10% (same everything else, worktree grade): net PnL −0.179445956 SOL,
   same fills/coins/drawdown — worse, so TP +15% kept.
+- Risk-guard refactor (risk.ts + verify.ts, thresholds unchanged),
+  worktree grade: net PnL **−0.168760231 SOL**, identical fills/coins/
+  drawdown and identical action-log hash — behaviour preserved exactly,
+  as intended. `node verify.ts`: 108/108 checks pass.
 
 The dev window is hostile (most round trips lose; the top 3 coins made 88%
 of gains, without them −0.21 SOL). The final score comes from a fresh

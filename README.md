@@ -33,8 +33,20 @@ at least 240 slots old, and the creator has never sold.
 
 ## Layout
 
-- `main.ts` — entrypoint; the grader runs `node /bot/main.ts`.
-- `strategy.ts` — all trading logic.
+- `main.ts` — entrypoint; the grader runs `node /bot/main.ts`. Assembles
+  and validates parameters, wraps the strategy for diagnostics, and only
+  speaks the harness protocol when run as the entrypoint.
+- `strategy.ts` — entry signal, sizing, guardrail pacing, diagnostics
+  counters, and the pure signal helpers (EMA step, window flow, flow
+  acceleration, price-run / near-high / reserve-growth tests).
+- `risk.ts` — the parts that must never misbehave, as pure helpers:
+  risk-limit validation, exit precedence (`decideExit`), the
+  constant-product mark formula, exposure-ledger cap accounting with
+  concentration reporting, and order hygiene (`sanitizeOrders`) as the
+  last gate before the harness.
+- `verify.ts` — local checks (`node verify.ts`): hand-computed cases for
+  every risk guard, exit threshold, and signal helper. Deterministic,
+  paper only, no harness needed.
 - `vendor/makefun-bot.ts` — the kit's `sdk/ts/makefun-bot.ts`, vendored byte
   for byte.
 
