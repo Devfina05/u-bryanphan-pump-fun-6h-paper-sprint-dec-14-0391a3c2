@@ -41,4 +41,14 @@ prize-eligible (prizes need net PnL > 0 on the final fresh 6-hour window);
 it is reported honestly, not dressed up.
 
 - TP +15% (V7 parameters carried from the proven prior sprint design):
-  pending first grade.
+  net PnL **−0.168760231 SOL** (return −1.69%, 90% interval −0.424..+0.010),
+  99 fills over 36 coins, 44 round trips, win rate 15.9%, max drawdown
+  2.11%, fees 0.052 SOL curve + 0.010 SOL tx. Guardrails met (36 coins with
+  a ≥ 0.01 SOL round trip, drawdown ok). Two executions reproduced byte for
+  byte. Ranked yes, prize no on dev (below hold-cash) — honest result.
+- TP +10% (same everything else, worktree grade): net PnL −0.179445956 SOL,
+  same fills/coins/drawdown — worse, so TP +15% kept.
+
+The dev window is hostile (most round trips lose; the top 3 coins made 88%
+of gains, without them −0.21 SOL). The final score comes from a fresh
+6-hour window; nothing here promises a positive result there.
